@@ -11,5 +11,6 @@ are not on the hot path for assets/traffic/taxonomy loops.
 | `taxonomy_incident_apply.py` | Apply a frozen taxonomy incident plan |
 | `taxonomy_incident_rollback.py` | Roll back an incident |
 | `taxonomy_incident_requeue_dry_run.py` | Dry-run requeue impact report |
+| `gc_sitemap_r2_state.py` | Whitelist-safe GC for orphaned `state/` objects in `sitemap-monitor` R2 |
 
 Prefer `python -m ops.<module> …` when a module exposes `__main__`.

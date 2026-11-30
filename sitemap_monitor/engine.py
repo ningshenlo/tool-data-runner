@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from collections.abc import Iterable
@@ -26,6 +27,9 @@ from .models import (
 from .normalize import normalize_sitemap_url
 from .parser import SitemapParseError, parse_sitemap
 from .storage import MetadataStore, ObjectStore, resource_id_for, site_id_for, stable_id
+
+
+logger = logging.getLogger(__name__)
 
 
 def _now_ms() -> int:
@@ -317,34 +321,25 @@ class SitemapMonitor:
         state_key = (
             f"state/{site_id}/{resource_id}/{fingerprint.metadata_hash}.jsonl.gz"
         )
-        should_write_state = (
-            existing is None
-            or existing.urlset_hash != fingerprint.urlset_hash
-            or existing.metadata_hash != fingerprint.metadata_hash
-        )
-        if should_write_state:
+
+        if existing is None:
             await self.objects.put(
                 state_key,
                 encode_state(fingerprint.entries),
                 "application/gzip",
             )
-        elif existing is not None:
-            state_key = existing.current_state_key
-
-        state = ResourceState(
-            content_hash=fingerprint.content_hash,
-            current_state_key=state_key,
-            etag=fetched.etag,
-            last_modified=fetched.last_modified,
-            metadata_hash=fingerprint.metadata_hash,
-            resource_id=resource_id,
-            sitemap_kind=fingerprint.kind,
-            url=requested_url,
-            url_count=fingerprint.url_count,
-            urlset_hash=fingerprint.urlset_hash,
-        )
-
-        if existing is None:
+            state = ResourceState(
+                content_hash=fingerprint.content_hash,
+                current_state_key=state_key,
+                etag=fetched.etag,
+                last_modified=fetched.last_modified,
+                metadata_hash=fingerprint.metadata_hash,
+                resource_id=resource_id,
+                sitemap_kind=fingerprint.kind,
+                url=requested_url,
+                url_count=fingerprint.url_count,
+                urlset_hash=fingerprint.urlset_hash,
+            )
             await self.metadata.save_resource(
                 site_id,
                 state,
@@ -371,6 +366,21 @@ class SitemapMonitor:
             )
 
         if existing.urlset_hash == fingerprint.urlset_hash:
+            # Reuse the existing state object on lastmod-only churn so semantic_unchanged
+            # runs never amplify R2 state writes or orphan prior state keys.
+            state_key = existing.current_state_key
+            state = ResourceState(
+                content_hash=fingerprint.content_hash,
+                current_state_key=state_key,
+                etag=fetched.etag,
+                last_modified=fetched.last_modified,
+                metadata_hash=existing.metadata_hash,
+                resource_id=resource_id,
+                sitemap_kind=fingerprint.kind,
+                url=requested_url,
+                url_count=fingerprint.url_count,
+                urlset_hash=fingerprint.urlset_hash,
+            )
             await self.metadata.save_resource(
                 site_id,
                 state,
@@ -437,7 +447,24 @@ class SitemapMonitor:
             else f"{detected_at_ms}-{fingerprint.urlset_hash[:12]}"
         )
         diff_key = f"diff/{site_id}/{resource_id}/{diff_identity}.json.gz"
+        await self.objects.put(
+            state_key,
+            encode_state(fingerprint.entries),
+            "application/gzip",
+        )
         await self.objects.put(diff_key, encode_diff(diff), "application/gzip")
+        state = ResourceState(
+            content_hash=fingerprint.content_hash,
+            current_state_key=state_key,
+            etag=fetched.etag,
+            last_modified=fetched.last_modified,
+            metadata_hash=fingerprint.metadata_hash,
+            resource_id=resource_id,
+            sitemap_kind=fingerprint.kind,
+            url=requested_url,
+            url_count=fingerprint.url_count,
+            urlset_hash=fingerprint.urlset_hash,
+        )
         await self.metadata.save_resource(
             site_id,
             state,
@@ -446,6 +473,17 @@ class SitemapMonitor:
             checked_at_ms=detected_at_ms,
             changed=True,
         )
+        if existing.current_state_key and existing.current_state_key != state_key:
+            delete = getattr(self.objects, "delete", None)
+            if delete is not None:
+                try:
+                    await delete(existing.current_state_key)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to delete superseded sitemap state %s: %s",
+                        existing.current_state_key,
+                        exc,
+                    )
         outcome = self._outcome(
             resource_id=resource_id,
             url=requested_url,

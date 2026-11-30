@@ -1309,3 +1309,11 @@ class CloudflareR2ObjectStore:
         response = await self.client.put(url, headers=headers, content=body)
         if response.status_code < 200 or response.status_code >= 300:
             raise CloudflareApiError(f"Cloudflare R2 PUT failed with HTTP {response.status_code}.")
+
+    async def delete(self, key: str) -> None:
+        url, headers = self._signed_request("DELETE", key, b"", None)
+        response = await self.client.delete(url, headers=headers)
+        if response.status_code == 404:
+            return
+        if response.status_code < 200 or response.status_code >= 300:
+            raise CloudflareApiError(f"Cloudflare R2 DELETE failed with HTTP {response.status_code}.")

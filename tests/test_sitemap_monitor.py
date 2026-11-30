@@ -13,6 +13,7 @@ import httpx
 
 from sitemap_monitor.catalog import load_published_catalog_sites
 from sitemap_monitor.cloudflare import (
+    CloudflareApiError,
     CloudflareD1Client,
     CloudflareD1MetadataStore,
     CloudflareR2ObjectStore,
@@ -668,6 +669,99 @@ class MonitorEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(changed.diff_key)
         self.assertEqual(fetcher.validators[sitemap_url][1].etag, '"v1"')
         self.assertEqual(fetcher.validators[sitemap_url][2].etag, '"v2"')
+
+        state_files = list((self.objects.root / "state").rglob("*.jsonl.gz"))
+        self.assertEqual(len(state_files), 1)
+        self.assertEqual(
+            self.objects._path(changed.state_key or ""),
+            state_files[0],
+        )
+
+    async def test_lastmod_only_change_reuses_state_without_leaking_or_breaking_diff(self) -> None:
+        sitemap_url = "https://example.com/sitemap.xml"
+        urlset_lastmod_only = b"""<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/Product/</loc><lastmod>2026-08-05</lastmod></url>
+  <url><loc>https://example.com/search?q=AI</loc></url>
+</urlset>"""
+        fetcher = FakeFetcher({
+            sitemap_url: [
+                response(sitemap_url, URLSET_A, etag='"v1"'),
+                response(sitemap_url, urlset_lastmod_only, etag='"v2"'),
+                response(sitemap_url, URLSET_B, etag='"v3"'),
+            ]
+        })
+        monitor = SitemapMonitor(self.metadata, self.objects, fetcher=fetcher)
+
+        baseline = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+        unchanged = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+        state_after_unchanged = await self.metadata.get_resource(self.site_id, sitemap_url)
+        state_files_before_change = list((self.objects.root / "state").rglob("*.jsonl.gz"))
+        changed = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+        state_files_after_change = list((self.objects.root / "state").rglob("*.jsonl.gz"))
+
+        self.assertEqual(baseline.result, "baseline")
+        self.assertEqual(unchanged.result, "semantic_unchanged")
+        self.assertEqual(unchanged.state_key, baseline.state_key)
+        self.assertIsNotNone(state_after_unchanged)
+        assert state_after_unchanged is not None
+        self.assertEqual(state_after_unchanged.current_state_key, baseline.state_key)
+        self.assertEqual(len(state_files_before_change), 1)
+
+        self.assertEqual(changed.result, "changed")
+        self.assertEqual(
+            (changed.added_count, changed.removed_count, changed.modified_count),
+            (1, 1, 1),
+        )
+        self.assertEqual(len(state_files_after_change), 1)
+        self.assertEqual(
+            self.objects._path(changed.state_key or ""),
+            state_files_after_change[0],
+        )
+
+    async def test_delete_failure_on_superseded_state_logs_warning_without_failing(self) -> None:
+        sitemap_url = "https://example.com/sitemap.xml"
+        fetcher = FakeFetcher({
+            sitemap_url: [
+                response(sitemap_url, URLSET_A, etag='"v1"'),
+                response(sitemap_url, URLSET_B, etag='"v2"'),
+            ]
+        })
+        monitor = SitemapMonitor(self.metadata, self.objects, fetcher=fetcher)
+        baseline = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+
+        with patch.object(
+            self.objects,
+            "delete",
+            new=AsyncMock(side_effect=RuntimeError("r2_delete_transient")),
+        ) as delete_mock:
+            with self.assertLogs("sitemap_monitor.engine", level="WARNING") as captured:
+                changed = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+
+        self.assertEqual(changed.result, "changed")
+        delete_mock.assert_awaited_once_with(baseline.state_key)
+        self.assertTrue(any("Failed to delete superseded sitemap state" in msg for msg in captured.output))
+        persisted = await self.metadata.get_resource(self.site_id, sitemap_url)
+        assert persisted is not None
+        self.assertEqual(persisted.current_state_key, changed.state_key)
+
+    async def test_missing_previous_state_fails_before_writing_new_state_object(self) -> None:
+        sitemap_url = "https://example.com/sitemap.xml"
+        fetcher = FakeFetcher({
+            sitemap_url: [
+                response(sitemap_url, URLSET_A, etag='"v1"'),
+                response(sitemap_url, URLSET_B, etag='"v2"'),
+            ]
+        })
+        monitor = SitemapMonitor(self.metadata, self.objects, fetcher=fetcher)
+        baseline = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+        await self.objects.delete(baseline.state_key or "")
+
+        failed = (await monitor.check_resource(self.site_id, sitemap_url)).outcome
+
+        self.assertEqual(failed.result, "failed")
+        self.assertEqual(failed.error_code, "previous_state_missing")
+        self.assertEqual(list((self.objects.root / "state").rglob("*.jsonl.gz")), [])
+        self.assertEqual(list((self.objects.root / "diff").rglob("*.json.gz")), [])
 
     async def test_304_index_reuses_stored_children_for_recursive_checks(self) -> None:
         robots = "https://example.com/robots.txt"
@@ -1986,6 +2080,37 @@ class CloudflareMetadataAdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             store._signed_request("GET", "../secret", b"", None)
         await store.close()
+
+    async def test_r2_adapter_delete_handles_204_404_500_and_traversal(self) -> None:
+        seen: list[tuple[str, str, str]] = []
+        statuses = iter([204, 404, 500])
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, str(request.url), request.headers.get("authorization", "")))
+            return httpx.Response(next(statuses))
+
+        store = CloudflareR2ObjectStore(
+            access_key_id="access",
+            account_id="account",
+            bucket="private-sitemap-state",
+            secret_access_key="secret",
+        )
+        await store.client.aclose()
+        store.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            await store.delete("state/site/resource/old.jsonl.gz")
+            await store.delete("state/site/resource/missing.jsonl.gz")
+            with self.assertRaises(CloudflareApiError):
+                await store.delete("state/site/resource/error.jsonl.gz")
+            with self.assertRaises(ValueError):
+                await store.delete("../escape")
+        finally:
+            await store.close()
+
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all(method == "DELETE" for method, _, _ in seen))
+        self.assertTrue(all("AWS4-HMAC-SHA256" in auth for _, _, auth in seen))
+        self.assertIn("private-sitemap-state/state/site/resource/old.jsonl.gz", seen[0][1])
 
 
 if __name__ == "__main__":

@@ -49,6 +49,8 @@ class ObjectStore(Protocol):
 
     async def put(self, key: str, body: bytes, content_type: str) -> None: ...
 
+    async def delete(self, key: str) -> None: ...
+
 
 class MetadataStore(Protocol):
     async def ensure_site(
@@ -245,6 +247,9 @@ class FileObjectStore:
             temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
 
 
 class SqliteMetadataStore:
