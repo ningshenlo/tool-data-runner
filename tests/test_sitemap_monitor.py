@@ -40,8 +40,11 @@ from sitemap_monitor.models import (
     CheckOutcome,
     FetchResult,
     FetchValidators,
+    MaintenanceResult,
     ResourceState,
+    SitemapJob,
     SiteScanResult,
+    SiteScanSnapshot,
     StoredSiteScan,
 )
 from sitemap_monitor.normalize import SitemapUrlError, normalize_sitemap_url
@@ -1253,6 +1256,83 @@ class SchedulerStoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.pruned_runs, 1)
         self.assertEqual(remaining_runs, {"run_changed"})
 
+    async def test_maintenance_breaks_old_baseline_chain_and_protects_anchors(self) -> None:
+        with self.store.connection:
+            for idx, created_at, status, promoted, baseline_id in (
+                ("scan_anchor", 100, "baseline_invalid", 1, None),
+                ("scan_old_chain_1", 200, "comparable", 0, "scan_anchor"),
+                ("scan_old_chain_2", 300, "comparable", 0, "scan_old_chain_1"),
+                ("scan_old_changed", 350, "comparable", 0, "scan_old_chain_2"),
+                ("scan_old_protected_by_recent", 400, "comparable", 0, "scan_old_chain_2"),
+                ("scan_recent", 900, "comparable", 0, "scan_old_protected_by_recent"),
+            ):
+                job_id = f"job_{idx}"
+                self.store.connection.execute(
+                    """
+                    INSERT INTO sitemap_jobs (
+                        id, idempotency_key, site_id, scheduled_for,
+                        schedule_version, status, available_at,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 1, 'succeeded', ?, ?, ?)
+                    """,
+                    (job_id, f"idem_{idx}", self.site_id, created_at, created_at, created_at, created_at),
+                )
+                self.store.connection.execute(
+                    """
+                    INSERT INTO sitemap_site_scans (
+                        id, job_id, site_id, attempt, baseline_scan_id,
+                        started_at, finished_at, discovery_mode,
+                        traversal_complete, attempted_resource_count,
+                        successful_resource_count, successful_resource_ratio,
+                        resource_count_before, resource_count_after,
+                        url_count_before, url_count_after,
+                        raw_resource_set_hash_after,
+                        normalized_resource_set_hash_after,
+                        resource_family_counts_json, resource_manifest_json,
+                        coverage_ratio, comparability_status, is_comparable,
+                        reason_codes_json, policy_version, is_committed,
+                        promoted_semantic_baseline, committed_at, created_at
+                    ) VALUES (?, ?, ?, 1, ?, ?, ?, 'robots', 1, 1, 1, 1.0,
+                              1, 1, 10, 10, 'r', 'n', '{}', '[]', 1.0, ?, 1,
+                              '[]', 'v1', 1, ?, ?, ?)
+                    """,
+                    (idx, job_id, self.site_id, baseline_id, created_at, created_at, status, promoted, created_at, created_at),
+                )
+            self.store.connection.execute(
+                """
+                INSERT INTO sitemap_resources (
+                    id, site_id, url, type, created_at, updated_at
+                ) VALUES ('res_scan', ?, 'https://example.com/s.xml', 'urlset', 100, 100)
+                """,
+                (self.site_id,),
+            )
+            self.store.connection.execute(
+                """
+                INSERT INTO sitemap_runs (
+                    id, run_key, site_id, resource_id, started_at,
+                    finished_at, result, site_scan_id, created_at
+                ) VALUES ('run_c', 'run_c', ?, 'res_scan', 350, 350, 'changed', 'scan_old_changed', 350)
+                """,
+                (self.site_id,),
+            )
+
+        result = await self.store.perform_maintenance(
+            job_cutoff_ms=500,
+            limit=100,
+            now_ms=1_000,
+            run_cutoff_ms=500,
+            scan_cutoff_ms=500,
+        )
+        remaining = {
+            row[0]
+            for row in self.store.connection.execute("SELECT id FROM sitemap_site_scans").fetchall()
+        }
+        self.assertEqual(result.pruned_scans, 2)
+        self.assertEqual(
+            remaining,
+            {"scan_anchor", "scan_old_changed", "scan_old_protected_by_recent", "scan_recent"},
+        )
+
     async def test_expired_final_attempt_is_recoverable_instead_of_stuck(self) -> None:
         await self._new_job(max_attempts=1)
         abandoned = (
@@ -1548,6 +1628,86 @@ class SchedulerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(scan["comparability_status"], "fetch_incomplete")
                 self.assertEqual(scan["is_committed"], 1)
                 self.assertEqual(scan["promoted_semantic_baseline"], 0)
+            finally:
+                await monitor.close()
+                store.close()
+
+    async def test_adaptive_site_cadence_and_multi_batch_maintenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            store = SqliteMetadataStore(root / "scheduler.sqlite3")
+            monitor = SitemapMonitor(store, FileObjectStore(root / "objects"))
+            scheduler = SitemapScheduler(
+                store,
+                monitor,
+                clock_ms=lambda: 1_000_000,
+                policy=SchedulerPolicy(
+                    check_interval_sec=21_600,
+                    large_site_url_threshold=500_000,
+                    large_site_resource_threshold=100,
+                    large_site_check_interval_sec=86_400,
+                    mega_site_url_threshold=5_000_000,
+                    mega_site_resource_threshold=300,
+                    mega_site_check_interval_sec=259_200,
+                    maintenance_batch_size=2,
+                    maintenance_max_batches_per_tick=4,
+                    jitter_ratio=0,
+                ),
+            )
+            try:
+                job = SitemapJob(
+                    attempts=1,
+                    base_error_streak=0,
+                    check_interval_sec=21_600,
+                    homepage_url="https://example.com/",
+                    idempotency_key="k1",
+                    job_id="j1",
+                    lease_token="t1",
+                    max_attempts=5,
+                    schedule_version=1,
+                    scheduled_for=1_000_000,
+                    site_id="s1",
+                    status="running",
+                )
+
+                def snap(urls: int, resources: int) -> SiteScanSnapshot:
+                    return SiteScanSnapshot(
+                        attempted_resource_count=resources,
+                        discovery_mode="robots",
+                        finished_at_ms=1_000_000,
+                        normalized_resource_set_hash="n",
+                        raw_resource_set_hash="r",
+                        resource_family_counts=(),
+                        resources=(),
+                        scan_id="sc1",
+                        site_id="s1",
+                        started_at_ms=999_000,
+                        successful_resource_count=resources,
+                        successful_resource_ratio=1.0,
+                        traversal_complete=True,
+                        traversal_reason_codes=(),
+                        url_count=urls,
+                    )
+
+                self.assertEqual(scheduler._site_interval(job, snap(10_000, 5)), 21_600)
+                self.assertEqual(scheduler._site_interval(job, snap(500_000, 5)), 86_400)
+                self.assertEqual(scheduler._site_interval(job, snap(10_000, 100)), 86_400)
+                self.assertEqual(scheduler._site_interval(job, snap(5_000_000, 5)), 259_200)
+                self.assertEqual(scheduler._site_interval(job, snap(10_000, 300)), 259_200)
+                self.assertEqual(
+                    scheduler._success_next_check_ms(job, 1_000_000, snap(5_000_000, 10)),
+                    1_000_000 + 259_200_000,
+                )
+
+                batches = [
+                    MaintenanceResult(pruned_runs=2),
+                    MaintenanceResult(pruned_runs=2),
+                    MaintenanceResult(pruned_runs=1),
+                ]
+                with patch.object(store, "perform_maintenance", new=AsyncMock(side_effect=batches)) as m:
+                    total = await scheduler.perform_maintenance()
+                self.assertEqual(total.pruned_runs, 5)
+                self.assertEqual(m.await_count, 3)
             finally:
                 await monitor.close()
                 store.close()

@@ -324,9 +324,14 @@ class CloudflareD1MetadataStore:
                           AND scan.comparability_status NOT IN (
                             'resource_set_changed', 'possible_migration'
                           )
+                          AND NOT (
+                            scan.promoted_semantic_baseline = 1
+                            AND scan.comparability_status = 'baseline_invalid'
+                          )
                           AND NOT EXISTS (
                             SELECT 1 FROM sitemap_site_scans dependent
                             WHERE dependent.baseline_scan_id = scan.id
+                              AND dependent.created_at >= ?
                           )
                           AND NOT EXISTS (
                             SELECT 1
@@ -344,7 +349,7 @@ class CloudflareD1MetadataStore:
                     )
                     RETURNING id
                     """,
-                    [scan_cutoff_ms, limit],
+                    [scan_cutoff_ms, scan_cutoff_ms, limit],
                 ),
                 (
                     """

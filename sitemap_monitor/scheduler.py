@@ -43,6 +43,13 @@ class SchedulerPolicy:
     scan_detail_retention_sec: int = 2_592_000
     job_retention_sec: int = 2_592_000
     maintenance_batch_size: int = 500
+    maintenance_max_batches_per_tick: int = 10
+    large_site_url_threshold: int = 500_000
+    large_site_resource_threshold: int = 100
+    large_site_check_interval_sec: int = 86_400
+    mega_site_url_threshold: int = 5_000_000
+    mega_site_resource_threshold: int = 300
+    mega_site_check_interval_sec: int = 259_200
     registration_refresh_sec: int = 3_600
     jitter_ratio: float = 0.10
 
@@ -62,10 +69,27 @@ class SchedulerPolicy:
             self.scan_detail_retention_sec,
             self.job_retention_sec,
             self.maintenance_batch_size,
+            self.maintenance_max_batches_per_tick,
+            self.large_site_url_threshold,
+            self.large_site_resource_threshold,
+            self.large_site_check_interval_sec,
+            self.mega_site_url_threshold,
+            self.mega_site_resource_threshold,
+            self.mega_site_check_interval_sec,
             self.registration_refresh_sec,
         )
         if any(value <= 0 for value in integer_values):
             raise ValueError("Scheduler intervals, leases, and attempts must be positive.")
+        if self.large_site_url_threshold > self.mega_site_url_threshold:
+            raise ValueError("large_site_url_threshold cannot exceed mega_site_url_threshold.")
+        if self.large_site_resource_threshold > self.mega_site_resource_threshold:
+            raise ValueError(
+                "large_site_resource_threshold cannot exceed mega_site_resource_threshold."
+            )
+        if self.large_site_check_interval_sec > self.mega_site_check_interval_sec:
+            raise ValueError(
+                "large_site_check_interval_sec cannot exceed mega_site_check_interval_sec."
+            )
         if self.retry_base_sec > self.retry_max_sec:
             raise ValueError("retry_base_sec cannot exceed retry_max_sec.")
         if not (
@@ -163,10 +187,15 @@ class SitemapScheduler:
         )
         return self._jittered_delay_ms(f"retry:{job.job_id}:{job.attempts}", seconds)
 
-    def _success_next_check_ms(self, job: SitemapJob, finished_at_ms: int) -> int:
+    def _success_next_check_ms(
+        self,
+        job: SitemapJob,
+        finished_at_ms: int,
+        site_scan: SiteScanSnapshot | None = None,
+    ) -> int:
         interval = self._jittered_delay_ms(
             f"success:{job.job_id}",
-            self._site_interval(job),
+            self._site_interval(job, site_scan),
         )
         return finished_at_ms + interval
 
@@ -187,8 +216,25 @@ class SitemapScheduler:
             seconds,
         )
 
-    def _site_interval(self, job: SitemapJob) -> int:
-        return job.check_interval_sec
+    def _site_interval(
+        self,
+        job: SitemapJob,
+        site_scan: SiteScanSnapshot | None = None,
+    ) -> int:
+        base = job.check_interval_sec
+        if site_scan is None:
+            return base
+        if (
+            site_scan.url_count >= self.policy.mega_site_url_threshold
+            or site_scan.successful_resource_count >= self.policy.mega_site_resource_threshold
+        ):
+            return max(base, self.policy.mega_site_check_interval_sec)
+        if (
+            site_scan.url_count >= self.policy.large_site_url_threshold
+            or site_scan.successful_resource_count >= self.policy.large_site_resource_threshold
+        ):
+            return max(base, self.policy.large_site_check_interval_sec)
+        return base
 
     async def register_sites(self, sites: Iterable[str]) -> tuple[str, ...]:
         registered: list[str] = []
@@ -352,21 +398,46 @@ class SitemapScheduler:
             < self.policy.maintenance_interval_sec * 1_000
         ):
             return MaintenanceResult()
-        result = await self.store.perform_maintenance(
-            job_cutoff_ms=max(
-                0, now_ms - self.policy.job_retention_sec * 1_000
-            ),
-            limit=self.policy.maintenance_batch_size,
-            now_ms=now_ms,
-            run_cutoff_ms=max(
-                0, now_ms - self.policy.run_detail_retention_sec * 1_000
-            ),
-            scan_cutoff_ms=max(
-                0, now_ms - self.policy.scan_detail_retention_sec * 1_000
-            ),
-        )
+        expired_jobs = 0
+        pruned_jobs = 0
+        pruned_runs = 0
+        pruned_scans = 0
+        for _ in range(self.policy.maintenance_max_batches_per_tick):
+            batch = await self.store.perform_maintenance(
+                job_cutoff_ms=max(
+                    0, now_ms - self.policy.job_retention_sec * 1_000
+                ),
+                limit=self.policy.maintenance_batch_size,
+                now_ms=now_ms,
+                run_cutoff_ms=max(
+                    0, now_ms - self.policy.run_detail_retention_sec * 1_000
+                ),
+                scan_cutoff_ms=max(
+                    0, now_ms - self.policy.scan_detail_retention_sec * 1_000
+                ),
+            )
+            expired_jobs += batch.expired_jobs
+            pruned_jobs += batch.pruned_jobs
+            pruned_runs += batch.pruned_runs
+            pruned_scans += batch.pruned_scans
+            if (
+                not batch.changed
+                or max(
+                    batch.expired_jobs,
+                    batch.pruned_jobs,
+                    batch.pruned_runs,
+                    batch.pruned_scans,
+                )
+                < self.policy.maintenance_batch_size
+            ):
+                break
         self._last_maintenance_at_ms = now_ms
-        return result
+        return MaintenanceResult(
+            expired_jobs=expired_jobs,
+            pruned_jobs=pruned_jobs,
+            pruned_runs=pruned_runs,
+            pruned_scans=pruned_scans,
+        )
 
     async def enqueue_due(self) -> tuple[int, int]:
         now_ms = self.clock_ms()
@@ -479,7 +550,9 @@ class SitemapScheduler:
             applied = await self.store.finish_job_success(
                 job,
                 finished_at_ms=finished_at_ms,
-                next_check_at_ms=self._success_next_check_ms(job, finished_at_ms),
+                next_check_at_ms=self._success_next_check_ms(
+                    job, finished_at_ms, site_scan
+                ),
                 comparability=comparability,
                 site_scan=site_scan,
             )
