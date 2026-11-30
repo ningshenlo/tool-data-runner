@@ -262,6 +262,73 @@ class GcSitemapR2StateTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_custom_delete_batch_size_and_timeout_batch_splitting(self) -> None:
+        now = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = "2026-10-01T00:00:00.000Z"
+        items = [(f"state/site_0/smr_1/o{i}.jsonl.gz", 100, old_ts) for i in range(5)]
+        deleted_batches: list[list[str]] = []
+
+        def batch_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, content=_list_xml(items))
+            if request.method == "POST" and "delete" in request.url.params:
+                root = ET.fromstring(request.content)
+                deleted_batches.append([elem.text or "" for elem in root.findall("./Object/Key")])
+                return httpx.Response(200, content=b"<DeleteResult/>")
+            return httpx.Response(200)
+
+        client = R2S3Client(
+            account_id="acc123",
+            access_key_id="key123",
+            secret_access_key="secret123",
+            bucket="sitemap-monitor",
+            transport=httpx.MockTransport(batch_handler),
+        )
+        try:
+            res = await run_gc(
+                client=client,
+                allowlist=set(),
+                prefixes=("state/site_0",),
+                min_age_hours=24.0,
+                apply=True,
+                concurrency=1,
+                post_check_sample=0,
+                delete_batch_size=2,
+                check_boundary=False,
+                now_utc=now,
+            )
+            self.assertEqual([len(b) for b in deleted_batches], [2, 2, 1])
+            self.assertEqual(res["deleted_objects"], 5)
+        finally:
+            await client.close()
+
+        split_attempts: list[int] = []
+
+        def split_handler(request: httpx.Request) -> httpx.Response:
+            root = ET.fromstring(request.content)
+            keys = [elem.text or "" for elem in root.findall("./Object/Key")]
+            split_attempts.append(len(keys))
+            if len(keys) > 50:
+                raise httpx.ReadTimeout("simulated R2 DeleteObjects timeout")
+            return httpx.Response(200, content=b"<DeleteResult/>")
+
+        split_client = R2S3Client(
+            account_id="acc123",
+            access_key_id="key123",
+            secret_access_key="secret123",
+            bucket="sitemap-monitor",
+            max_retries=1,
+            transport=httpx.MockTransport(split_handler),
+        )
+        try:
+            errs = await split_client.delete_objects(
+                [f"state/site_0/smr_1/k{i}.jsonl.gz" for i in range(80)]
+            )
+            self.assertEqual(errs, ())
+            self.assertEqual(split_attempts, [80, 40, 40])
+        finally:
+            await split_client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

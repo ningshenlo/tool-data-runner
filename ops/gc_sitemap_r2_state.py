@@ -170,7 +170,7 @@ class R2S3Client:
         access_key_id: str,
         secret_access_key: str,
         bucket: str,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float = 120.0,
         max_retries: int = 5,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
@@ -182,7 +182,10 @@ class R2S3Client:
         self.bucket = bucket
         self.max_retries = max_retries
         self.host = f"{account_id}.r2.cloudflarestorage.com"
-        self.client = httpx.AsyncClient(timeout=timeout_seconds, transport=transport)
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds, connect=30.0),
+            transport=transport,
+        )
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -341,16 +344,27 @@ class R2S3Client:
             raise ValueError("DeleteObjects supports at most 1000 keys per batch.")
         body = build_delete_objects_xml(keys)
         content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
-        response = await self._request(
-            "POST",
-            "",
-            query_params=[("delete", "")],
-            body=body,
-            extra_headers={
-                "content-md5": content_md5,
-                "content-type": "application/xml",
-            },
-        )
+        try:
+            response = await self._request(
+                "POST",
+                "",
+                query_params=[("delete", "")],
+                body=body,
+                extra_headers={
+                    "content-md5": content_md5,
+                    "content-type": "application/xml",
+                },
+            )
+        except (RuntimeError, httpx.TimeoutException) as exc:
+            is_timeout = isinstance(exc, httpx.TimeoutException) or isinstance(
+                exc.__cause__, httpx.TimeoutException
+            )
+            if is_timeout and len(keys) > 50:
+                mid = len(keys) // 2
+                left = await self.delete_objects(keys[:mid])
+                right = await self.delete_objects(keys[mid:])
+                return left + right
+            raise
         if response.status_code < 200 or response.status_code >= 300:
             raise RuntimeError(
                 f"R2 DeleteObjects failed with HTTP {response.status_code}: {response.text[:300]}"
@@ -498,7 +512,10 @@ async def _process_prefix(
     allowlist: set[str],
     cutoff_utc: datetime,
     apply: bool,
+    delete_batch_size: int = 200,
 ) -> ShardStats:
+    if not 1 <= delete_batch_size <= 1000:
+        raise ValueError("delete_batch_size must be between 1 and 1000.")
     stats = ShardStats(prefix=prefix)
     batch: list[ListedObject] = []
     token: str | None = None
@@ -554,7 +571,7 @@ async def _process_prefix(
                 stats.candidate_orphan_bytes += obj.size
                 if apply:
                     batch.append(obj)
-                    if len(batch) >= 1000:
+                    if len(batch) >= delete_batch_size:
                         await flush_batch()
         if not page.is_truncated or not page.next_continuation_token:
             break
@@ -606,11 +623,14 @@ async def run_gc(
     apply: bool,
     concurrency: int,
     post_check_sample: int,
+    delete_batch_size: int = 200,
     check_boundary: bool = True,
     now_utc: datetime | None = None,
 ) -> dict[str, object]:
     if min_age_hours < 1.0:
         raise ValueError("--min-age-hours must be at least 1.0 for safety.")
+    if not 1 <= delete_batch_size <= 1000:
+        raise ValueError("--delete-batch-size must be between 1 and 1000.")
     run_started = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff_utc = run_started - timedelta(hours=min_age_hours)
 
@@ -628,6 +648,7 @@ async def run_gc(
                 allowlist=allowlist,
                 cutoff_utc=cutoff_utc,
                 apply=apply,
+                delete_batch_size=delete_batch_size,
             )
 
     shard_results = await asyncio.gather(*(run_shard(prefix) for prefix in prefixes))
@@ -702,6 +723,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-age-hours", type=float, default=24.0, help="Only delete orphans older than this (min 1.0h)")
     parser.add_argument("--min-allowlist", type=int, default=40_000, help="Safety floor for PG current_state_key count")
     parser.add_argument("--concurrency", type=int, default=8, help="Concurrent R2 shard workers")
+    parser.add_argument("--delete-batch-size", type=int, default=200, help="Keys per DeleteObjects call (1-1000)")
+    parser.add_argument("--timeout-seconds", type=float, default=120.0, help="HTTP request timeout in seconds")
     parser.add_argument("--prefix", action="append", default=[], help="Specific state/ prefix to scan (repeatable)")
     parser.add_argument("--post-check-sample", type=int, default=100, help="Live allowlist HEAD check sample size after --apply")
     parser.add_argument("--report-out", default="", help="Write JSON receipt to this file")
@@ -712,6 +735,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--min-allowlist must be >= 0")
     if args.concurrency <= 0:
         parser.error("--concurrency must be positive")
+    if not 1 <= args.delete_batch_size <= 1000:
+        parser.error("--delete-batch-size must be between 1 and 1000")
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
     return args
 
 
@@ -748,6 +775,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         access_key_id=access_key,
         secret_access_key=secret_key,
         bucket=bucket,
+        timeout_seconds=args.timeout_seconds,
     )
     try:
         receipt = await run_gc(
@@ -758,6 +786,7 @@ async def _async_main(args: argparse.Namespace) -> int:
             apply=bool(args.apply),
             concurrency=args.concurrency,
             post_check_sample=args.post_check_sample,
+            delete_batch_size=args.delete_batch_size,
             check_boundary=not bool(args.prefix),
         )
     finally:
