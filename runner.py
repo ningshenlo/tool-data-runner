@@ -1819,6 +1819,7 @@ def main() -> None:
                         config,
                         args.limit,
                         interval_seconds,
+                        telemetry,
                     ),
                 )
             )
@@ -1855,7 +1856,9 @@ def main() -> None:
             asyncio.run(
                 run_with_service_heartbeat(
                     config,
-                    lambda telemetry: run_assets_loop(config, args.limit, interval_seconds),
+                    lambda telemetry: run_assets_loop(
+                        config, args.limit, interval_seconds, telemetry
+                    ),
                 )
             )
             return
@@ -1873,6 +1876,7 @@ def main() -> None:
                         config,
                         args.limit,
                         args.interval_seconds or config.domain_state_poll_interval_seconds,
+                        telemetry,
                     ),
                 )
             )
@@ -1887,7 +1891,7 @@ def main() -> None:
         asyncio.run(
             run_with_service_heartbeat(
                 config,
-                lambda telemetry: run_loop(config, args.limit, interval_seconds),
+                lambda telemetry: run_loop(config, args.limit, interval_seconds, telemetry),
             )
         )
         return

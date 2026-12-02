@@ -23,10 +23,46 @@ async def run_periodic_facts_once(
     }
 
 
+class _PeriodicScheduleAggregator:
+    """Keeps periodic-facts-worker's next_poll_at set to the soonest sub-loop poll."""
+
+    def __init__(self, telemetry: Any | None) -> None:
+        self._telemetry = telemetry
+        self._next_by_workload: dict[str, float] = {}
+
+    def proxy(self, workload: str) -> Any | None:
+        if self._telemetry is None:
+            return None
+        parent = self
+
+        class _Proxy:
+            async def heartbeat(self, metadata: dict[str, Any] | None = None) -> None:
+                if not metadata or "next_poll_at" not in metadata:
+                    await parent._telemetry.heartbeat(metadata)
+                    return
+                from datetime import datetime, timezone
+
+                raw_ts = str(metadata["next_poll_at"])
+                try:
+                    parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    parent._next_by_workload[workload] = parsed.timestamp()
+                except ValueError:
+                    await parent._telemetry.heartbeat(metadata)
+                    return
+                soonest = min(parent._next_by_workload.values())
+                soonest_iso = datetime.fromtimestamp(soonest, tz=timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"
+                )
+                await parent._telemetry.heartbeat({**metadata, "next_poll_at": soonest_iso})
+
+        return _Proxy()
+
+
 async def run_periodic_facts_loop(
     config: Any,
     traffic_limit: int | None,
     interval_seconds: int,
+    service_telemetry: Any | None = None,
 ) -> None:
     import runner as r
 
@@ -39,9 +75,20 @@ async def run_periodic_facts_loop(
         traffic_concurrency=getattr(config, "traffic_concurrency", config.concurrency),
         domain_concurrency=getattr(config, "domain_state_concurrency", config.concurrency),
     )
+    aggregator = _PeriodicScheduleAggregator(service_telemetry)
     await asyncio.gather(
-        r.run_loop(config, traffic_limit or config.limit, traffic_interval),
-        r.run_domain_state_loop(config, config.domain_state_limit, domain_state_interval),
+        r.run_loop(
+            config,
+            traffic_limit or config.limit,
+            traffic_interval,
+            aggregator.proxy("traffic"),
+        ),
+        r.run_domain_state_loop(
+            config,
+            config.domain_state_limit,
+            domain_state_interval,
+            aggregator.proxy("domain_state"),
+        ),
     )
 
 

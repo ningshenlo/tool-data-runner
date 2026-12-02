@@ -60,58 +60,53 @@ async def _run_once(config: Config, d1: D1Client, limit: int | None = None) -> d
     log_info("traffic_runner.batch.start", limit=effective_limit, concurrency=concurrency)
     store = D1TaskStore(d1)
     traffic_month = _runner.previous_traffic_month()
+    queued = 0
+    release_available = 0
+    release_probe_attempted = 0
+    release_not_scheduled = 0
+    release_waiting = 0
+    similarweb: Any | None = None
+
     if not _runner.traffic_release_probe_window_open(config):
         log_info(
             "traffic_release_gate.not_scheduled",
             traffic_month=traffic_month,
             probe_start_day=getattr(config, "traffic_release_probe_start_day", None),
         )
-        return {
-            "traffic_queued": 0,
-            "claimed": 0,
-            "done": 0,
-            "no_data": 0,
-            "forbidden": 0,
-            "failed": 0,
-            "stale": 0,
-            "release_available": 0,
-            "release_probe_attempted": 0,
-            "release_not_scheduled": 1,
-            "release_waiting": 0,
-        }
-
-    similarweb = _runner.SimilarWebClient(config)
-    release = await _runner.D1TrafficReleaseStore(d1).check_or_probe(
-        traffic_month,
-        config.traffic_release_probe_domain,
-        config.traffic_release_probe_interval_seconds,
-        similarweb,
-    )
-    if not release.available:
-        log_info(
-            "traffic_release_gate.blocked",
-            traffic_month=traffic_month,
-            status=release.status,
-            observed_latest_month=release.observed_latest_month,
+        release_not_scheduled = 1
+    else:
+        similarweb = _runner.SimilarWebClient(config)
+        release = await _runner.D1TrafficReleaseStore(d1).check_or_probe(
+            traffic_month,
+            config.traffic_release_probe_domain,
+            config.traffic_release_probe_interval_seconds,
+            similarweb,
         )
-        return {
-            "traffic_queued": 0,
-            "claimed": 0,
-            "done": 0,
-            "no_data": 0,
-            "forbidden": 0,
-            "failed": 0,
-            "stale": 0,
-            "release_available": 0,
-            "release_probe_attempted": 1 if release.probe_attempted else 0,
-            "release_not_scheduled": 0,
-            "release_waiting": 0 if release.probe_attempted else 1,
-        }
+        if not release.available:
+            log_info(
+                "traffic_release_gate.blocked",
+                traffic_month=traffic_month,
+                status=release.status,
+                observed_latest_month=release.observed_latest_month,
+            )
+            release_probe_attempted = 1 if release.probe_attempted else 0
+            release_waiting = 0 if release.probe_attempted else 1
+        else:
+            release_available = 1
+            release_probe_attempted = 1 if release.probe_attempted else 0
+            queued = await store.queue_missing_traffic_tasks(
+                config.traffic_release_queue_limit, traffic_month
+            )
+            log_info(
+                "traffic_runner.queue_missing_traffic_tasks.done",
+                queued=queued,
+                traffic_month=traffic_month,
+            )
 
-    queued = await store.queue_missing_traffic_tasks(config.traffic_release_queue_limit, traffic_month)
-    log_info("traffic_runner.queue_missing_traffic_tasks.done", queued=queued, traffic_month=traffic_month)
     tasks = await store.claim_due_tasks(effective_limit, config.runner_instance_id)
     log_info("traffic_runner.claim_due_tasks.done", claimed=len(tasks))
+    if tasks and similarweb is None:
+        similarweb = _runner.SimilarWebClient(config)
 
     semaphore = asyncio.Semaphore(concurrency)
     counts = {
@@ -122,10 +117,10 @@ async def _run_once(config: Config, d1: D1Client, limit: int | None = None) -> d
         "forbidden": 0,
         "failed": 0,
         "stale": 0,
-        "release_available": 1,
-        "release_probe_attempted": 1 if release.probe_attempted else 0,
-        "release_not_scheduled": 0,
-        "release_waiting": 0,
+        "release_available": release_available,
+        "release_probe_attempted": release_probe_attempted,
+        "release_not_scheduled": release_not_scheduled,
+        "release_waiting": release_waiting,
     }
 
     async def guarded(task: TrafficTask) -> None:

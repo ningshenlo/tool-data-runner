@@ -30,9 +30,14 @@ def assets_next_delay_seconds(
     return max(1, int(idle_interval_seconds))
 
 
-async def run_assets_loop(config: Any, limit: int | None, interval_seconds: int) -> None:
+async def run_assets_loop(
+    config: Any,
+    limit: int | None,
+    interval_seconds: int,
+    service_telemetry: Any | None = None,
+) -> None:
     # Batch helpers still live in runner.py; imported lazily to avoid import cycles.
-    from runner import log_error, log_info, run_assets_once
+    from runner import log_error, log_info, report_service_schedule, run_assets_once
 
     effective_limit = limit or config.asset_limit
     log_info(
@@ -61,6 +66,7 @@ async def run_assets_loop(config: Any, limit: int | None, interval_seconds: int)
             raise
         except Exception as error:
             log_error("assets_runner.batch.failed", error=str(error)[:500])
+        await report_service_schedule(service_telemetry, next_delay)
         if next_delay == 0:
             await asyncio.sleep(0)
             continue

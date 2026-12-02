@@ -43,11 +43,17 @@ class DomainDiscoveryBackoff:
             self.next_discovery_at = now + min(900, 60 * 2 ** (self.empty_scans - 1))
 
 
-async def run_domain_state_loop(config: Any, limit: int | None, interval_seconds: int) -> None:
+async def run_domain_state_loop(
+    config: Any,
+    limit: int | None,
+    interval_seconds: int,
+    service_telemetry: Any | None = None,
+) -> None:
     from runner import (
         AHREFS_DEFAULT_REQUESTS_PER_MINUTE,
         log_error,
         log_info,
+        report_service_schedule,
         run_domain_state_once,
     )
 
@@ -88,4 +94,5 @@ async def run_domain_state_loop(config: Any, limit: int | None, interval_seconds
             # Avoid 1s error storms when a batch fails (e.g. SQL/catalog miss).
             next_delay = max(30, int(interval_seconds))
             log_error("domain_state_runner.batch.failed", error=str(error)[:500])
+        await report_service_schedule(service_telemetry, next_delay)
         await asyncio.sleep(next_delay)

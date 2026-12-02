@@ -3879,6 +3879,49 @@ class RunnerStoreLifecycleTests(unittest.IsolatedAsyncioTestCase):
             3,
         )
 
+    async def test_run_once_drains_due_prior_month_tasks_when_release_gate_closed(self) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO traffic_tasks (normalized_domain, source, traffic_month, status, attempts, max_attempts, next_retry_at)
+            VALUES ('retry-oct.example', 'similarweb', '2026-10-01', 'failed', 1, 5, '2026-11-30T00:00:00Z')
+            """
+        )
+        self.connection.commit()
+
+        class RetryClient:
+            async def fetch(self, domain: str, traffic_month: str) -> runner.FetchResult:
+                return runner.FetchResult(
+                    status="done",
+                    monthly_rows=[{"traffic_month": traffic_month, "visits": 5000}],
+                    observed_latest_month=traffic_month,
+                )
+
+        class Config:
+            limit = 20
+            concurrency = 1
+            traffic_release_probe_domain = "chatgpt.com"
+            traffic_release_probe_interval_seconds = 3600
+            traffic_release_queue_limit = 5000
+            runner_instance_id = "release-gate-drain-test"
+            max_retries = 0
+
+        with patch.object(runner, "SimilarWebClient", return_value=RetryClient()), patch.object(
+            runner,
+            "previous_traffic_month",
+            return_value="2026-11-01",
+        ), patch.object(runner, "traffic_release_probe_window_open", return_value=False):
+            counts = await runner._run_once(Config(), self.d1, 20)
+
+        self.assertEqual(counts["release_not_scheduled"], 1)
+        self.assertEqual(counts["release_available"], 0)
+        self.assertEqual(counts["traffic_queued"], 0)
+        self.assertEqual(counts["claimed"], 1)
+        self.assertEqual(counts["done"], 1)
+        row = self.connection.execute(
+            "SELECT status FROM traffic_tasks WHERE normalized_domain = 'retry-oct.example' AND traffic_month = '2026-10-01'"
+        ).fetchone()
+        self.assertEqual(row["status"], "done")
+
     async def test_domain_queue_claim_lease_complete(self) -> None:
         self.add_tool("domain-flow")
         store = runner.D1DomainStateStore(self.d1)
@@ -4511,6 +4554,46 @@ class FaviconFallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(asset.mime_type, "image/svg+xml")
             self.assertTrue(asset.key.endswith(".svg"))
             self.assertIn(b">B</text>", asset.body)
+
+    async def test_assets_and_periodic_loops_report_next_poll_at(self) -> None:
+        class TelemetryStub:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            async def heartbeat(self, metadata: dict[str, Any] | None = None) -> None:
+                if metadata is not None:
+                    self.calls.append(metadata)
+
+        class StopLoop(BaseException):
+            pass
+
+        class Config:
+            asset_limit = 10
+            limit = 10
+            domain_state_limit = 10
+            poll_interval_seconds = 300
+            domain_state_poll_interval_seconds = 60
+            concurrency = 1
+
+        assets_tel = TelemetryStub()
+        with patch.object(runner, "run_assets_once", AsyncMock(return_value={"claimed": 0})), patch(
+            "workloads.assets.loops.asyncio.sleep",
+            side_effect=StopLoop,
+        ):
+            with self.assertRaises(StopLoop):
+                await runner.run_assets_loop(Config(), None, 30, assets_tel)
+        self.assertTrue(assets_tel.calls)
+        self.assertIn("next_poll_at", assets_tel.calls[-1])
+
+        periodic_tel = TelemetryStub()
+        with patch.object(runner, "run_once", AsyncMock(return_value={"claimed": 0})), patch.object(
+            runner, "run_domain_state_once", AsyncMock(return_value={"claimed": 0})
+        ), patch("workloads.traffic.loops.asyncio.sleep", side_effect=StopLoop), patch(
+            "workloads.domain_state.loops.asyncio.sleep", side_effect=StopLoop
+        ):
+            with self.assertRaises(StopLoop):
+                await runner.run_periodic_facts_loop(Config(), None, 300, periodic_tel)
+        self.assertTrue(any("next_poll_at" in call for call in periodic_tel.calls))
 
 
 if __name__ == "__main__":
