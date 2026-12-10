@@ -60,10 +60,12 @@ class D1TaskStore:
         )
 
         queued = 0
+        seen_domains: set[str] = set()
         for candidate in candidates:
-            domain = str(candidate.get("normalized_domain") or "")
-            if not domain:
+            domain = str(candidate.get("normalized_domain") or "").strip().lower()
+            if not domain or domain in seen_domains:
                 continue
+            seen_domains.add(domain)
             meta = await self.d1.run(
                 """
                 INSERT INTO traffic_tasks (
@@ -89,6 +91,69 @@ class D1TaskStore:
                 [domain, TRAFFIC_SOURCE, traffic_month, now],
             )
             queued += int(meta.get("changes") or 0)
+
+        remaining = max(0, limit - len(candidates))
+        if remaining > 0:
+            try:
+                channel_candidates = await self.d1.query(
+                    """
+                    SELECT lower(trim(p.source_domain)) AS normalized_domain
+                    FROM backlink_channel_profiles p
+                    LEFT JOIN domain_traffic_monthly tm
+                      ON tm.normalized_domain = lower(trim(p.source_domain))
+                     AND tm.source = ?
+                     AND tm.traffic_month = ?
+                    LEFT JOIN traffic_tasks task
+                      ON task.normalized_domain = lower(trim(p.source_domain))
+                     AND task.source = ?
+                     AND task.traffic_month = ?
+                    WHERE p.review_status = 'verified'
+                      AND p.quality IN ('strong', 'relevant')
+                      AND trim(p.source_domain) <> ''
+                      AND tm.traffic_month IS NULL
+                      AND (
+                        task.normalized_domain IS NULL
+                        OR task.status = 'done'
+                      )
+                    GROUP BY lower(trim(p.source_domain))
+                    ORDER BY min(coalesce(task.updated_at, '')) ASC, lower(trim(p.source_domain)) ASC
+                    LIMIT ?
+                    """,
+                    [TRAFFIC_SOURCE, traffic_month, TRAFFIC_SOURCE, traffic_month, remaining],
+                )
+            except Exception:
+                channel_candidates = []
+
+            for candidate in channel_candidates:
+                domain = str(candidate.get("normalized_domain") or "").strip().lower()
+                if not domain or domain in seen_domains:
+                    continue
+                seen_domains.add(domain)
+                meta = await self.d1.run(
+                    """
+                    INSERT INTO traffic_tasks (
+                      normalized_domain, source, traffic_month, status, last_queued_at, next_retry_at, last_error
+                    )
+                    VALUES (?, ?, ?, 'queued', ?, NULL, NULL)
+                    ON CONFLICT (normalized_domain, source, traffic_month) DO UPDATE SET
+                      status = 'queued',
+                      attempts = 0,
+                      generation = traffic_tasks.generation + 1,
+                      last_queued_at = excluded.last_queued_at,
+                      last_started_at = NULL,
+                      last_fetched_at = NULL,
+                      next_retry_at = NULL,
+                      last_error = 'Requeued because the monthly materialization is missing',
+                      lease_owner = NULL,
+                      lease_token = NULL,
+                      lease_expires_at = NULL,
+                      dead_letter_at = NULL,
+                      updated_at = excluded.last_queued_at
+                    WHERE traffic_tasks.status = 'done'
+                    """,
+                    [domain, TRAFFIC_SOURCE, traffic_month, now],
+                )
+                queued += int(meta.get("changes") or 0)
 
         return queued
 

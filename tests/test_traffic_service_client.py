@@ -68,10 +68,10 @@ class TrafficServiceClientTests(unittest.TestCase):
         self.assertEqual(request.headers["Authorization"], f"Bearer {TOKEN}")
         self.assertEqual(json.loads(request.content), {"url": "sheeter.ai", "include_raw": True})
 
-    def test_no_data_and_forbidden_and_errors(self):
+    def test_no_data_and_service_errors(self):
         self.assertEqual(run(Recorder((200, service_item("no_data", raw=None)))).status, "no_data")
-        forbidden = run(Recorder((200, service_item("error", raw=None, error={"code": "upstream_http_403"}))))
-        self.assertEqual(forbidden.status, "forbidden")
+        blocked = run(Recorder((200, service_item("error", raw=None, error={"code": "upstream_http_403"}))))
+        self.assertEqual((blocked.status, blocked.error), ("failed", "traffic_service:upstream_http_403"))
         limited = run(Recorder((200, service_item("error", raw=None, error={"code": "upstream_http_429"}))))
         self.assertEqual((limited.status, limited.error), ("failed", "traffic_service:upstream_http_429"))
         unauthorized = run(Recorder((401, {"error": "unauthorized"})))

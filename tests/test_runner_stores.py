@@ -2254,6 +2254,30 @@ class RunnerStoreLifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(row["status"], "queued")
 
+    async def test_backlink_channel_domains_join_the_monthly_traffic_queue(self) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO backlink_channel_profiles (
+              channel_key, source_domain, name, quality, review_status,
+              mutation_id, updated_by, created_at, updated_at
+            )
+            VALUES (
+              'domain:verified-outreach.example', 'Verified-Outreach.example', 'Verified Outreach',
+              'strong', 'verified', 'm1', 'admin', '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z'
+            )
+            """
+        )
+        self.connection.commit()
+        store = runner.D1TaskStore(self.d1)
+
+        self.assertEqual(await store.queue_missing_traffic_tasks(10, "2026-06-01"), 1)
+        row = self.task_row(
+            "traffic_tasks",
+            "normalized_domain = ? AND source = ? AND traffic_month = ?",
+            ["verified-outreach.example", runner.TRAFFIC_SOURCE, "2026-06-01"],
+        )
+        self.assertEqual(row["status"], "queued")
+
     async def test_similarweb_keywords_and_raw_payload_are_preserved(self) -> None:
         tool_id = self.add_tool("traffic-keywords", status="published")
         traffic_month = "2026-06-01"

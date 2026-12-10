@@ -144,8 +144,6 @@ class SimilarWebClient:
         if status != "ok":
             error = item.get("error") if isinstance(item.get("error"), dict) else {}
             code = str(error.get("code") or "unknown")
-            if code == "upstream_http_403":
-                return FetchResult(status="forbidden", monthly_rows=[], error="similarweb_forbidden")
             return FetchResult(status="failed", monthly_rows=[], error=f"traffic_service:{code}"[:300])
         payload = item.get("raw")
         if not isinstance(payload, dict):
